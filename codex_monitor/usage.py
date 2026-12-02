@@ -578,12 +578,13 @@ class AccountState:
             reset_credits = self.credits["available_count"]
         elif self.usage and (self.usage.get("rate_limit_reset_credits") or {}).get("available_count") is not None:
             reset_credits = self.usage["rate_limit_reset_credits"]["available_count"]
-        earliest = None
-        for c in (self.credits or {}).get("credits") or []:
-            if c.get("status", "available") == "available":
-                e = parse_iso(c.get("expires_at"))
-                if e and (earliest is None or e < earliest):
-                    earliest = e
+        reset_credit_expiries = []
+        for credit in (self.credits or {}).get("credits") or []:
+            if credit.get("status", "available") == "available":
+                expiry = parse_iso(credit.get("expires_at"))
+                if expiry is not None:
+                    reset_credit_expiries.append(expiry)
+        reset_credit_expiries.sort()
         plan = (self.usage or {}).get("plan_type") or (self.live.plan_type if self.live else None) or self.ident.get("plan")
         credit_info = (self.usage or {}).get("credits") or {}
         tight = min(windows, key=lambda w: w["remaining_percent"]) if windows else None
@@ -602,7 +603,8 @@ class AccountState:
             "limit_reached": bool(rate_limit and (rate_limit.get("limit_reached") or rate_limit.get("allowed") is False)),
             "limit_reached_detail": reached_detail((self.usage or {}).get("rate_limit_reached_type")) if not live else None,
             "reset_credits": reset_credits,
-            "reset_credits_earliest_expiry": earliest,
+            "reset_credits_earliest_expiry": next(iter(reset_credit_expiries), None),
+            "reset_credit_expiries": reset_credit_expiries,
             "credits_balance": credit_info.get("balance"),
             "credits_unlimited": credit_info.get("unlimited") is True,
             "subscription_until": self.ident.get("subscription_until"),
