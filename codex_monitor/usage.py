@@ -8,6 +8,7 @@ import os
 import re
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -132,7 +133,60 @@ def fetch_usage(auth: dict) -> dict:
         raise UsageError("auth.json has invalid identity fields; re-login this account") from None
     if access_token_expired(ident):
         raise UsageError(f"access token expired at {fmt_local(ident['access_expires'])}; refresh or re-login", 401)
-    return validate_usage(_get("/wham/usage", token, ident["account_id"]))
+    account_id = ident["account_id"]
+    data = validate_usage(_get("/wham/usage", token, account_id))
+    plan = (data.get("plan_type") or ident["plan"]).strip().lower()
+    credits = data.get("credits") or {}
+    # Plans may be absent or use a new name. The account-scoped endpoint
+    # decides whether workspace billing is available for that profile.
+    personal_plan = plan in {"free", "go", "plus", "pro"}
+    if (account_id and (data.get("account_id") or account_id) == account_id
+            and (not personal_plan or credits.get("has_credits") is True
+                 or isinstance(data.get("spend_control"), dict))):
+        enrich_workspace_credits(data, token, account_id)
+    return data
+
+
+def enrich_workspace_credits(data: dict, token: str, account_id: str) -> None:
+    prefix = "/accounts/" + quote(account_id, safe="")
+    credits = data.get("credits") or {}
+    if credits.get("balance") is None and not credits.get("unlimited"):
+        data["workspace_balance_requested"] = True
+        try:
+            result = _get(prefix + "/remaining_balance", token, account_id, timeout=4)
+            balance = result.get("balance")
+            _number(balance)
+            if result.get("account_id", account_id) == account_id:
+                data["workspace_balance"] = balance
+        except UsageError:
+            pass  # Workspace billing permissions are independent of quota access.
+
+    control = data.get("spend_control")
+    limit = (data.get("individual_limit") or (data.get("rate_limit") or {}).get("individual_limit")
+             or (control.get("individual_limit") if isinstance(control, dict) else None))
+    try:
+        if not limit and isinstance(control, dict):
+            monthly = _get(prefix + "/spend-controls/current-user/monthly-usage", token, account_id, timeout=4)
+            if monthly.get("account_id", account_id) != account_id:
+                return
+            limit = _object(monthly.get("effective_monthly_limit"))
+            if limit.get("limit_mode") != "amount_credits":
+                return
+            limit = {**limit, "used": monthly.get("current_month_usage")}
+        if limit:
+            limit = _object(limit)
+            if limit.get("limit_mode", "amount_credits") != "amount_credits":
+                return
+            _number(limit.get("limit"))
+            _number(limit.get("used"))
+            remaining = max(0.0, float(limit["limit"]) - float(limit["used"]))
+            _number(remaining)
+            data["member_credits_remaining"] = remaining
+            data["member_credits_total"] = limit["limit"]
+            reset = epoch(limit.get("reset_at") or limit.get("resets_at"))
+            data["member_credits_reset_at"] = reset.isoformat() if reset else None
+    except (UsageError, OSError):
+        pass  # Monthly allowance is optional even when the workspace balance is visible.
 
 
 def auto_refresh_enabled() -> bool:
@@ -586,6 +640,9 @@ class AccountState:
                     earliest = e
         plan = (self.usage or {}).get("plan_type") or (self.live.plan_type if self.live else None) or self.ident.get("plan")
         credit_info = (self.usage or {}).get("credits") or {}
+        balance = credit_info.get("balance")
+        if balance is None:
+            balance = (self.usage or {}).get("workspace_balance")
         tight = min(windows, key=lambda w: w["remaining_percent"]) if windows else None
         return {
             "name": self.name,
@@ -603,7 +660,11 @@ class AccountState:
             "limit_reached_detail": reached_detail((self.usage or {}).get("rate_limit_reached_type")) if not live else None,
             "reset_credits": reset_credits,
             "reset_credits_earliest_expiry": earliest,
-            "credits_balance": credit_info.get("balance"),
+            "credits_balance": balance,
+            "credits_workspace": (self.usage or {}).get("workspace_balance_requested", False),
+            "member_credits_remaining": (self.usage or {}).get("member_credits_remaining"),
+            "member_credits_total": (self.usage or {}).get("member_credits_total"),
+            "member_credits_reset_at": (self.usage or {}).get("member_credits_reset_at"),
             "credits_unlimited": credit_info.get("unlimited") is True,
             "subscription_until": self.ident.get("subscription_until"),
             "subscription_checked": self.ident.get("subscription_checked"),
